@@ -131,13 +131,30 @@ fn an_argument_value_still_works() {
 }
 
 #[test]
-fn a_value_is_required_one_way_or_the_other() {
+fn a_value_and_stdin_together_are_refused() {
     let env = TestEnv::new();
-    assert!(!env.run(&["config", ID, "set", "K"], None).status.success());
     assert!(!env
         .run(&["config", ID, "set", "K", "v", "--stdin"], Some("w"))
         .status
         .success());
+    assert_eq!(env.config(), serde_json::json!({}));
+}
+
+#[test]
+fn an_omitted_value_is_read_from_stdin_and_not_echoed() {
+    let env = TestEnv::new();
+    let out = env.run(&["config", ID, "set", "K"], Some("s3cret\n"));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Set K");
+    assert_eq!(env.config(), serde_json::json!({ "K": "s3cret" }));
+}
+
+#[test]
+fn an_omitted_value_with_nothing_on_stdin_is_refused() {
+    let env = TestEnv::new();
+    let out = env.run(&["config", ID, "set", "K"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no value given"));
     assert_eq!(env.config(), serde_json::json!({}));
 }
 

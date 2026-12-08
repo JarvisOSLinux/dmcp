@@ -173,7 +173,7 @@ dmcp install <id> --ignore-platform # Install despite an unvouched host (see Pla
 dmcp run <id>                      # Run a server
 dmcp tools <id>                    # List tools on a server
 dmcp call <id> <tool> --args '{}'  # Call a tool (one-shot: spawn, call once, kill)
-dmcp config <id> set <KEY> --stdin # Set a value read from stdin, not echoed (secrets: argv is world-readable)
+dmcp config <id> set <KEY>        # Omit the value: hidden prompt on a TTY, else read from stdin; not echoed (argv is world-readable)
 dmcp call <id> <tool> --session <sid> # Keep a stateful user-scope server alive across calls (broker)
 dmcp session list|close|gc         # Inspect / close live sessions; sweep idle ones
 dmcp serve                         # Run dmcp as MCP server
@@ -402,6 +402,8 @@ The `dmcp serve` instructions state the retry rule: if a call to a server with
 - No comments explaining what code does; only non-obvious WHY
 
 ## Changelog — corrected claims
+
+*2026-12-08:* `dmcp config <id> set <KEY>` with no value reads it (#68). On a terminal it prompts with echo off (nix termios; off unix the prompt echoes, since there is no termios there); otherwise it reads all of stdin, dropping one trailing newline, so `--stdin` is now the default and kept only for scripts that pass it. Only the key is printed. An empty value is refused unless `--stdin` was given, so a forgotten argument with stdin closed cannot blank a stored secret; `set KEY ""` still clears one. A value and `--stdin` together are still an error. Not done: restoring the terminal if Ctrl-C lands mid-prompt, and the issue's optional warning when a sensitive key is given on the command line. `tests/config_set_stdin.rs` covers the piped paths.
 
 *2026-11-19:* the older-dmcp item of the #63 review. A released dmcp cannot be changed, so it is closed in two halves: the registry refuses `execution` for now, and `requiredFeatures` (`src/features.rs`) makes every dmcp from this one on refuse a manifest that needs a feature it lacks, at `install`/`connect` and before every launch (`transport::select_runnable` for `call`, `tools`, `run`, the broker and both elevation checks; `setup` ahead of its re-exec). Mutation-checked: dropping the gate in `select_runnable`, `install` or `connect` each fails the test that names it.
 
