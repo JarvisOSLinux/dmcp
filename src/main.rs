@@ -340,13 +340,14 @@ enum ConfigAction {
         /// Config key
         key: String,
 
-        /// Config value (omit with --stdin)
-        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        /// Config value. Omit it to type it at a prompt that does not echo,
+        /// or to pipe it in: any local user can read a running process's
+        /// command line, so leave secrets out of it.
+        #[arg(conflicts_with = "stdin")]
         value: Option<String>,
 
-        /// Read the value from standard input (a trailing newline is dropped)
-        /// and do not echo it. For secrets: any local user can read a running
-        /// process's command line.
+        /// Read the value from standard input (a trailing newline is dropped).
+        /// The same as omitting the value; kept for scripts that pass it.
         #[arg(long)]
         stdin: bool,
     },
@@ -417,11 +418,17 @@ enum SourcesAction {
     },
 }
 
-/// The value for `config set --stdin`: all of stdin, less one trailing newline.
-fn read_value_from_stdin() -> String {
-    use std::io::Read;
+/// The value for `config set` when none is given: one line typed at a prompt
+/// that does not echo, or, from a pipe, all of stdin; less one trailing newline.
+fn read_value_from_stdin(key: &str) -> String {
+    use std::io::{IsTerminal, Read};
     let mut value = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut value) {
+    let read = if std::io::stdin().is_terminal() {
+        read_line_hidden(key, &mut value)
+    } else {
+        std::io::stdin().read_to_string(&mut value).map(|_| ())
+    };
+    if let Err(e) = read {
         eprintln!("Error: could not read the value from stdin: {e}");
         std::process::exit(1);
     }
@@ -432,6 +439,30 @@ fn read_value_from_stdin() -> String {
         }
     }
     value
+}
+
+#[cfg(unix)]
+fn read_line_hidden(key: &str, value: &mut String) -> std::io::Result<()> {
+    use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg};
+    let stdin = std::io::stdin();
+    eprint!("Value for {key} (input hidden): ");
+    let saved = tcgetattr(&stdin)?;
+    let mut hidden = saved.clone();
+    hidden.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(&stdin, SetArg::TCSANOW, &hidden)?;
+    let read = stdin.read_line(value);
+    let restored = tcsetattr(&stdin, SetArg::TCSANOW, &saved);
+    eprintln!();
+    read?;
+    Ok(restored?)
+}
+
+// shortcut: no echo control off unix, so the typed value shows; add it if
+// dmcp is ever used interactively on Windows.
+#[cfg(not(unix))]
+fn read_line_hidden(key: &str, value: &mut String) -> std::io::Result<()> {
+    eprint!("Value for {key}: ");
+    std::io::stdin().read_line(value).map(|_| ())
 }
 
 fn set_config_or_exit(paths: &Paths, id: &str, key: &str, value: &str, quiet_value: bool) {
@@ -538,6 +569,7 @@ fn main() {
         },
         Commands::Config { id, action } => match action {
             ConfigAction::Set { key, value, stdin } => {
+                let quiet_value = value.is_none();
                 let value = match value {
                     Some(value) => value,
                     None => {
@@ -551,10 +583,17 @@ fn main() {
                                 }
                             }
                         }
-                        read_value_from_stdin()
+                        let value = read_value_from_stdin(&key);
+                        // An omitted argument with stdin closed must not blank
+                        // a stored secret; `set KEY ""` still clears one.
+                        if value.is_empty() && !stdin {
+                            eprintln!("Error: no value given for {key}");
+                            std::process::exit(1);
+                        }
+                        value
                     }
                 };
-                set_config_or_exit(&paths, &id, &key, &value, stdin)
+                set_config_or_exit(&paths, &id, &key, &value, quiet_value)
             }
             ConfigAction::Get { key, json } => match get_server(&paths, &id) {
                 Some((manifest, _)) => {
