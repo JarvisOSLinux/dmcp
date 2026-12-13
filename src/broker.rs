@@ -1009,15 +1009,13 @@ mod server {
                         client, prompts, ..
                     } = &mut *slot;
                     let client = client.as_ref().unwrap();
-                    let fut = client.call_tool(CallToolRequestParams {
-                        meta: None,
-                        name: tool.clone().into(),
-                        arguments: if args_obj.is_empty() {
-                            None
+                    let fut = client.call_tool({
+                        let params = CallToolRequestParams::new(tool.clone());
+                        if args_obj.is_empty() {
+                            params
                         } else {
-                            Some(args_obj)
-                        },
-                        task: None,
+                            params.with_arguments(args_obj)
+                        }
                     });
                     // The server may ask a question while this call is in
                     // flight, and it stays blocked until answered — so the

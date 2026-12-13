@@ -4,7 +4,7 @@
 
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, ContentBlock, InitializeResult, ServerCapabilities};
 use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde::Deserialize;
@@ -162,7 +162,7 @@ impl DmcpServer {
         let system = p.system || !p.user;
         let servers = crate::list_servers(&self.paths, user, system, false);
         let json = serde_json::to_string_pretty(&servers).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
     #[tool(description = "Get detailed info for a server by ID")]
@@ -231,9 +231,9 @@ impl DmcpServer {
                     out.insert("trust_status".into(), a.report.trust_status.into());
                 }
                 let json = serde_json::to_string_pretty(&out).unwrap_or_default();
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            None => Ok(CallToolResult::error(vec![Content::text(format!(
+            None => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Server not found: {}",
                 id
             ))])),
@@ -257,7 +257,7 @@ impl DmcpServer {
                 let mut notice = String::new();
                 match crate::install::agent_trust_gate(&status, allow_community) {
                     crate::install::TrustGate::Deny(reason) => {
-                        return Ok(CallToolResult::error(vec![Content::text(format!(
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                             "Refused to install {}: {}",
                             p.id, reason
                         ))]));
@@ -281,14 +281,14 @@ impl DmcpServer {
                     !p.no_setup,
                     false,
                 ) {
-                    Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                    Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                         "Installed {}{}",
                         p.id, notice
                     ))])),
-                    Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
                 }
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         }
     }
 
@@ -303,10 +303,10 @@ impl DmcpServer {
         // One registry fetch, shared with the CLI's `dmcp update` path.
         let assessed = match crate::update::assess_servers(&self.paths, std::slice::from_ref(&id)) {
             Ok(a) => a,
-            Err(e) => return Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         };
         let Some(assessed) = assessed.into_iter().next() else {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Server not installed: {}",
                 id
             ))]));
@@ -314,9 +314,9 @@ impl DmcpServer {
 
         match update_decision(&assessed) {
             UpdateDecision::Disowned(msg) | UpdateDecision::Refuse(msg) => {
-                Ok(CallToolResult::error(vec![Content::text(msg)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
-            UpdateDecision::UpToDate => Ok(CallToolResult::success(vec![Content::text(format!(
+            UpdateDecision::UpToDate => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "{} is already up to date (registry manifest hash matches the installed copy)",
                 id
             ))])),
@@ -329,12 +329,12 @@ impl DmcpServer {
                         let prefix = warning
                             .map(|w| format!("[warn] {}\n", w))
                             .unwrap_or_default();
-                        Ok(CallToolResult::success(vec![Content::text(format!(
+                        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                             "{}Updated {} ({} -> {})",
                             prefix, id, old, new
                         ))]))
                     }
-                    Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
                 }
             }
         }
@@ -347,11 +347,11 @@ impl DmcpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let id = params.0.id;
         match crate::uninstall(&self.paths, &id) {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Uninstalled {}",
                 id
             ))])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         }
     }
 
@@ -362,11 +362,11 @@ impl DmcpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let p = params.0;
         match crate::set_config_value(&self.paths, &p.id, &p.key, &p.value) {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Set {} = {}",
                 p.key, p.value
             ))])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         }
     }
 
@@ -389,9 +389,9 @@ impl DmcpServer {
                     })
                     .collect();
                 let json = serde_json::to_string_pretty(&out).unwrap_or_default();
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         }
     }
 
@@ -403,7 +403,7 @@ impl DmcpServer {
         let p = params.0;
         match crate::call::call_tool(&self.paths, &p.id, &p.tool, p.args).await {
             Ok(result) => Ok(result),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
         }
     }
 
@@ -421,9 +421,9 @@ impl DmcpServer {
             Ok(pids) => {
                 let json = serde_json::to_string_pretty(&serde_json::json!({ "pids": pids }))
                     .unwrap_or_default();
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e)])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)])),
         }
     }
 
@@ -437,7 +437,7 @@ impl DmcpServer {
         let include_log = params.0.include_log;
         let status = self.orchestrator.get_task_status(include_log).await;
         let json = serde_json::to_string_pretty(&status).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
     #[tool(description = "Kill a dispatched task by PID.")]
@@ -453,34 +453,29 @@ impl DmcpServer {
                 } else {
                     format!("Task {} not found (already completed or invalid)", pid)
                 };
-                Ok(CallToolResult::success(vec![Content::text(msg)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(e)])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)])),
         }
     }
 }
 
 #[tool_handler]
 impl ServerHandler for DmcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some(
-                "dmcp is an MCP server manager. Use these tools to list, install, update, uninstall, \
-                 configure, and run MCP servers. You can also list and call tools on installed servers. \
-                 get_server_info reports update_available and revoked for an installed server: if a call to a \
-                 server with update_available=true fails, run update_server once and retry; a revoked server \
-                 should be uninstalled, not updated. \
-                 For concurrent multitasking: dispatch_tasks spawns multiple tool calls in parallel and returns PIDs; \
-                 get_task_status returns completed/failed results; kill_task aborts a task by PID. \
-                 A system-scope server's tools need root, so calling one asks the user to authenticate and the call \
-                 does not return until they do: prefer dispatch_tasks for it, so you get a PID immediately and poll \
-                 with get_task_status instead of blocking. If the result says elevation was not granted, the user \
-                 declined or this session cannot prompt at all - report that and do not retry in a loop."
-                    .into(),
-            ),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            ..Default::default()
-        }
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "dmcp is an MCP server manager. Use these tools to list, install, update, uninstall, \
+             configure, and run MCP servers. You can also list and call tools on installed servers. \
+             get_server_info reports update_available and revoked for an installed server: if a call to a \
+             server with update_available=true fails, run update_server once and retry; a revoked server \
+             should be uninstalled, not updated. \
+             For concurrent multitasking: dispatch_tasks spawns multiple tool calls in parallel and returns PIDs; \
+             get_task_status returns completed/failed results; kill_task aborts a task by PID. \
+             A system-scope server's tools need root, so calling one asks the user to authenticate and the call \
+             does not return until they do: prefer dispatch_tasks for it, so you get a PID immediately and poll \
+             with get_task_status instead of blocking. If the result says elevation was not granted, the user \
+             declined or this session cannot prompt at all - report that and do not retry in a loop.",
+        )
     }
 }
 

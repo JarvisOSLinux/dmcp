@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use rmcp::model::{CallToolRequestParams, CallToolResult, Content};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 use rmcp::transport::TokioChildProcess;
 use rmcp::ServiceExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,6 +19,21 @@ use crate::elevation::{is_elevated, re_exec_elevated, AUTH_WAITING_NOTICE_SUDO};
 use crate::models::{Manifest, Transport};
 use crate::paths::Paths;
 use crate::run::config_to_env;
+
+/// Build the request for `call_tool`: the tool's name and its arguments.
+/// rmcp 3.x made `CallToolRequestParams` non-exhaustive, so construction goes
+/// through its builder rather than a struct literal.
+fn call_params(
+    tool_name: &str,
+    args_obj: serde_json::Map<String, serde_json::Value>,
+) -> CallToolRequestParams {
+    let params = CallToolRequestParams::new(tool_name.to_string());
+    if args_obj.is_empty() {
+        params
+    } else {
+        params.with_arguments(args_obj)
+    }
+}
 
 /// Errors from calling tools.
 #[derive(Debug)]
@@ -495,8 +510,8 @@ fn result_from_cli_exit(
     authenticated: bool,
 ) -> Result<CallToolResult, CallError> {
     match code {
-        Some(0) => Ok(CallToolResult::success(vec![Content::text(stdout)])),
-        Some(2) => Ok(CallToolResult::error(vec![Content::text(stdout)])),
+        Some(0) => Ok(CallToolResult::success(vec![ContentBlock::text(stdout)])),
+        Some(2) => Ok(CallToolResult::error(vec![ContentBlock::text(stdout)])),
         _ if authenticated => Err(CallError::ToolCallFailed(format!(
             "system-scope server '{}' was elevated (the password was accepted), \
              then failed: {}",
@@ -853,16 +868,7 @@ async fn drive_stdio_call(
         .unwrap_or_default();
 
     let result = client
-        .call_tool(CallToolRequestParams {
-            meta: None,
-            name: tool_name.to_string().into(),
-            arguments: if args_obj.is_empty() {
-                None
-            } else {
-                Some(args_obj)
-            },
-            task: None,
-        })
+        .call_tool(call_params(tool_name, args_obj))
         .await
         .map_err(|e| CallError::ToolCallFailed(e.to_string()));
 
@@ -894,16 +900,7 @@ async fn call_tool_remote(
         .unwrap_or_default();
 
     let result = client
-        .call_tool(CallToolRequestParams {
-            meta: None,
-            name: tool_name.to_string().into(),
-            arguments: if args_obj.is_empty() {
-                None
-            } else {
-                Some(args_obj)
-            },
-            task: None,
-        })
+        .call_tool(call_params(tool_name, args_obj))
         .await
         .map_err(|e| CallError::ToolCallFailed(e.to_string()))?;
 
@@ -999,7 +996,6 @@ pub fn call_is_error(result: &CallToolResult) -> bool {
 mod tests {
     use super::*;
     use crate::platform::PlatformDecl;
-    use rmcp::model::Content;
 
     fn stdio() -> Vec<Transport> {
         vec![Transport::Stdio {
@@ -1973,14 +1969,14 @@ mod tests {
 
     #[test]
     fn success_result_is_plain_output_with_no_error_status() {
-        let ok = CallToolResult::success(vec![Content::text("hello")]);
+        let ok = CallToolResult::success(vec![ContentBlock::text("hello")]);
         assert_eq!(format_call_result(&ok), "hello");
         assert!(!call_is_error(&ok));
     }
 
     #[test]
     fn error_result_omits_the_sentinel_and_is_flagged_structurally() {
-        let err = CallToolResult::error(vec![Content::text("boom")]);
+        let err = CallToolResult::error(vec![ContentBlock::text("boom")]);
         // The output stream is the tool's content only — no "(Error)" sentinel
         // that tool output could otherwise forge.
         let out = format_call_result(&err);

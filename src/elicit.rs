@@ -30,8 +30,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rmcp::model::{
-    ClientCapabilities, ClientInfo, CreateElicitationRequestParams, CreateElicitationResult,
-    ElicitationCapability, FormElicitationCapability,
+    ElicitRequestParams, ElicitResult, ElicitationCapability, FormElicitationCapability,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ClientHandler, RoleClient};
@@ -89,25 +88,33 @@ pub enum PromptAnswer {
     Cancel,
 }
 
-impl From<PromptAnswer> for CreateElicitationResult {
+impl From<PromptAnswer> for ElicitResult {
     fn from(a: PromptAnswer) -> Self {
         use rmcp::model::ElicitationAction;
         match a {
-            PromptAnswer::Accept { content } => CreateElicitationResult {
-                action: ElicitationAction::Accept,
+            PromptAnswer::Accept { content } => {
                 // The reply must conform to the requested schema, which is an
                 // object. Anything else is the driver's bug, and dropping it
                 // beats sending the server a shape it cannot read.
-                content: content.is_object().then_some(content),
-            },
-            PromptAnswer::Decline => CreateElicitationResult {
-                action: ElicitationAction::Decline,
-                content: None,
-            },
-            PromptAnswer::Cancel => CreateElicitationResult {
-                action: ElicitationAction::Cancel,
-                content: None,
-            },
+                ElicitResult::new(ElicitationAction::Accept)
+                    .with_content_if_object(content)
+            }
+            PromptAnswer::Decline => ElicitResult::new(ElicitationAction::Decline),
+            PromptAnswer::Cancel => ElicitResult::new(ElicitationAction::Cancel),
+        }
+    }
+}
+
+trait ElicitResultExt {
+    fn with_content_if_object(self, content: serde_json::Value) -> Self;
+}
+
+impl ElicitResultExt for ElicitResult {
+    fn with_content_if_object(self, content: serde_json::Value) -> Self {
+        if content.is_object() {
+            self.with_content(content)
+        } else {
+            self
         }
     }
 }
@@ -120,7 +127,7 @@ pub struct Prompt {
 
 /// Decline without asking anyone — the answer whenever there is no path to a
 /// human, or the budget is spent.
-fn declined() -> CreateElicitationResult {
+fn declined() -> ElicitResult {
     PromptAnswer::Decline.into()
 }
 
@@ -189,9 +196,9 @@ impl ServerClient {
 }
 
 /// Flatten rmcp's request enum into the shape a driver renders.
-pub fn to_prompt_request(server: &str, params: CreateElicitationRequestParams) -> PromptRequest {
+pub fn to_prompt_request(server: &str, params: ElicitRequestParams) -> PromptRequest {
     match params {
-        CreateElicitationRequestParams::FormElicitationParams {
+        ElicitRequestParams::FormElicitationParams {
             message,
             requested_schema,
             ..
@@ -201,42 +208,42 @@ pub fn to_prompt_request(server: &str, params: CreateElicitationRequestParams) -
             schema: serde_json::to_value(requested_schema).ok(),
             url: None,
         },
-        CreateElicitationRequestParams::UrlElicitationParams { message, url, .. } => {
-            PromptRequest {
-                server: server.to_string(),
-                message,
-                schema: None,
-                url: Some(url),
-            }
-        }
+        ElicitRequestParams::UrlElicitationParams { message, url, .. } => PromptRequest {
+            server: server.to_string(),
+            message,
+            schema: None,
+            url: Some(url),
+        },
+        // `ElicitRequestParams` is `#[non_exhaustive]`: a future mode arrives
+        // unrenderable, so it flattens to a bare message rather than failing.
+        _ => PromptRequest {
+            server: server.to_string(),
+            message: String::new(),
+            schema: None,
+            url: None,
+        },
     }
 }
 
 impl ClientHandler for ServerClient {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::default();
+    fn get_info(&self) -> rmcp::model::InitializeRequestParams {
         // Advertise elicitation only when a prompt can actually be answered.
         // A server checks this before asking, so claiming it unconditionally
         // would invite questions into a path whose only reply is "no".
+        let mut info = rmcp::model::InitializeRequestParams::default();
         if self.can_ask() {
-            info.capabilities = ClientCapabilities {
-                elicitation: Some(ElicitationCapability {
-                    // Form mode only: URL mode asks the client to open a
-                    // browser, which a headless daemon cannot promise.
-                    form: Some(FormElicitationCapability::default()),
-                    url: None,
-                }),
-                ..info.capabilities
-            };
+            info.capabilities.elicitation = Some(
+                ElicitationCapability::new().with_form(FormElicitationCapability::new()),
+            );
         }
         info
     }
 
     async fn create_elicitation(
         &self,
-        request: CreateElicitationRequestParams,
+        request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
-    ) -> Result<CreateElicitationResult, rmcp::ErrorData> {
+    ) -> Result<ElicitResult, rmcp::ErrorData> {
         Ok(self.ask(request).await)
     }
 }
@@ -248,7 +255,7 @@ impl ServerClient {
     /// Every path ends in an answer. There is no branch that leaves the server
     /// waiting, because a wedged elicitation is a wedged tool call, which is the
     /// hang this whole mechanism exists to avoid.
-    async fn ask(&self, request: CreateElicitationRequestParams) -> CreateElicitationResult {
+    async fn ask(&self, request: ElicitRequestParams) -> ElicitResult {
         let Some(sink) = self.prompts.as_ref() else {
             return declined();
         };
@@ -277,8 +284,8 @@ mod tests {
     use super::*;
     use rmcp::model::ElicitationAction;
 
-    fn form(message: &str) -> CreateElicitationRequestParams {
-        CreateElicitationRequestParams::FormElicitationParams {
+    fn form(message: &str) -> ElicitRequestParams {
+        ElicitRequestParams::FormElicitationParams {
             meta: None,
             message: message.to_string(),
             requested_schema: rmcp::model::ElicitationSchema::new(Default::default()),
@@ -321,7 +328,7 @@ mod tests {
     /// render them knowingly rather than seeing an empty question.
     #[test]
     fn a_url_prompt_keeps_its_url() {
-        let params = CreateElicitationRequestParams::UrlElicitationParams {
+        let params = ElicitRequestParams::UrlElicitationParams {
             meta: None,
             message: "Authorize here".into(),
             url: "https://example.invalid/auth".into(),
@@ -335,18 +342,18 @@ mod tests {
     /// ever carries content.
     #[test]
     fn answers_map_onto_the_protocols_three_outcomes() {
-        let accept: CreateElicitationResult = PromptAnswer::Accept {
+        let accept: ElicitResult = PromptAnswer::Accept {
             content: serde_json::json!({"answer": "yes"}),
         }
         .into();
         assert_eq!(accept.action, ElicitationAction::Accept);
         assert_eq!(accept.content.unwrap()["answer"], "yes");
 
-        let decline: CreateElicitationResult = PromptAnswer::Decline.into();
+        let decline: ElicitResult = PromptAnswer::Decline.into();
         assert_eq!(decline.action, ElicitationAction::Decline);
         assert!(decline.content.is_none());
 
-        let cancel: CreateElicitationResult = PromptAnswer::Cancel.into();
+        let cancel: ElicitResult = PromptAnswer::Cancel.into();
         assert_eq!(cancel.action, ElicitationAction::Cancel);
         assert!(cancel.content.is_none());
     }
@@ -355,7 +362,7 @@ mod tests {
     /// protocol carries an object, and a server cannot read anything else.
     #[test]
     fn a_malformed_accept_payload_does_not_reach_the_server() {
-        let r: CreateElicitationResult = PromptAnswer::Accept {
+        let r: ElicitResult = PromptAnswer::Accept {
             content: serde_json::json!("not an object"),
         }
         .into();

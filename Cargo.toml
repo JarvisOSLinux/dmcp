@@ -15,7 +15,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 sha2 = "0.10"
 shellexpand = "3"
 tokio = { version = "1", features = ["full"] }
-rmcp = { version = "0.16", features = ["server", "client", "transport-io", "transport-child-process", "macros", "schemars", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.13.0", features = ["server", "client", "transport-io", "transport-child-process", "macros", "schemars", "transport-streamable-http-client-reqwest", "elicitation"] }
 schemars = "1"
 
 [target.'cfg(unix)'.dependencies]
