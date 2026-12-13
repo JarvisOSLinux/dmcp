@@ -700,8 +700,37 @@ fn main() {
             ignore_platform,
         } => {
             let run_setup = !no_setup;
-            let is_url = id_or_url.starts_with("http://") || id_or_url.starts_with("https://");
-            if is_url {
+            // Determine install path: registry ID, HTTP URL, or git SSH URL
+            let is_http_url = id_or_url.starts_with("http://") || id_or_url.starts_with("https://");
+            let is_git_ssh = id_or_url.starts_with("git@");
+
+            if is_git_ssh {
+                // Git SSH URL: clone repo and install as MCP server
+                let scope = if system {
+                    dmcp::discovery::Scope::System
+                } else {
+                    dmcp::discovery::Scope::User
+                };
+                if scope == dmcp::discovery::Scope::System && !is_elevated() {
+                    re_exec_elevated();
+                }
+                let id_part = id_or_url.split('/').next_back().unwrap_or("unknown");
+                let id = id_part.trim_end_matches(".git");
+                match dmcp::install::install_git_repo(
+                    &paths,
+                    &id_or_url,
+                    scope,
+                    run_setup,
+                    ignore_platform,
+                    id.to_string(),
+                ) {
+                    Ok(()) => println!("Installed {} from git repo", id),
+                    Err(e) => {
+                        eprintln!("Error installing from git: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else if is_http_url {
                 // URL: use connect flow
                 let scope = if system {
                     dmcp::discovery::Scope::System

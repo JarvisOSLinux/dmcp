@@ -38,7 +38,9 @@ pub use config::set_config_value;
 pub use connect::connect;
 pub use discovery::{get_manifest_path, get_server, list_servers, ServerInfo};
 pub use doc_comments::{extract_tool_docs, first_description, ToolDoc};
-pub use install::{fetch_server_from_registry, install, scope_from_registry_server, uninstall};
+pub use install::{
+    fetch_server_from_registry, install, install_git_repo, scope_from_registry_server, uninstall,
+};
 pub use models::{Index, Manifest};
 pub use paths::Paths;
 pub use platform::{host_platform, PlatformDecl, UnsupportedHost};

@@ -1,6 +1,6 @@
 //! Install and uninstall MCP servers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
@@ -196,6 +196,282 @@ pub fn install(
     }
 
     Ok(())
+}
+
+/// Install a git repository as an MCP server.
+///
+/// Clones the git repository and creates a minimal MCP server manifest
+/// if one doesn't exist in the repo. Trust status is "unknown" since
+/// no registry reviewed this server.
+pub fn install_git_repo(
+    paths: &Paths,
+    url: &str,
+    scope: crate::discovery::Scope,
+    run_setup: bool,
+    ignore_platform: bool,
+    server_id: String,
+) -> Result<(), InstallError> {
+    // Git SSH URLs need special handling - we can't fetch a manifest via HTTP
+    // So we clone the repo directly and create a minimal manifest
+
+    let install_dir = match scope {
+        crate::discovery::Scope::User => paths.user_install_dir().join(&server_id),
+        crate::discovery::Scope::System => paths.system_install_dir().join(&server_id),
+    };
+    let readers = Readers::for_scope(scope);
+
+    // Clone the repo first; the platform gate reads the manifest found inside it,
+    // and a gate that runs before the clone has nothing to read.
+    let temp = temp_clone_dir();
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(InstallError::CreateDir)?;
+
+    let temp_str = temp.to_str().ok_or(InstallError::InvalidRegistry)?;
+
+    // Clone with --depth 1 for speed
+    let status = Command::new("git")
+        .args(["clone", "--depth", "1", url, temp_str])
+        .status()
+        .map_err(InstallError::GitFailed)?;
+
+    if !status.success() {
+        return Err(InstallError::GitFailed(std::io::Error::other(
+            "git clone failed",
+        )));
+    }
+
+    // Try to find and read a manifest from the repo
+    let manifest = try_read_manifest_from_repo(&temp)?;
+    let had_manifest = manifest.is_some();
+
+    // The platform gate: a manifest the repo ships may declare the platforms
+    // it was vetted on. Refuse before any install side effect. A repo with no
+    // manifest declares nothing and stays unrestricted.
+    if !ignore_platform {
+        if let Some(ref m) = manifest {
+            if let Some(refusal) = crate::platform::check_host(m) {
+                std::fs::remove_dir_all(&temp).ok();
+                return Err(InstallError::PlatformUnsupported(refusal));
+            }
+        }
+    }
+
+    let mut manifest = manifest.unwrap_or_else(|| {
+        // Create minimal manifest if none found
+        serde_json::json!({
+            "id": server_id.clone(),
+            "name": server_id,
+            "version": "1.0.0",
+            "scope": "user",
+            "transports": [{"type": "stdio", "command": "server.py"}],
+            "installDir": install_dir.to_string_lossy(),
+            "trustStatus": "unknown",
+            "config": {}
+        })
+    });
+
+    // Ensure we have an id
+    if manifest.get("id").is_none() {
+        manifest["id"] = serde_json::Value::String(server_id.clone());
+    }
+    if manifest.get("name").is_none() {
+        manifest["name"] = serde_json::Value::String(server_id.clone());
+    }
+
+    let install_dir = match scope {
+        crate::discovery::Scope::User => paths.user_install_dir().join(&server_id),
+        crate::discovery::Scope::System => paths.system_install_dir().join(&server_id),
+    };
+
+    // Clear any stale files
+    let _ = std::fs::remove_dir_all(&install_dir);
+    create_install_dir(&install_dir, readers).map_err(InstallError::CreateDir)?;
+
+    // Copy the repo's server tree: the whole clone when it shipped a
+    // manifest, else the directory holding the entry point.
+    let tree = find_install_tree(&temp, had_manifest);
+    copy_dir_all(&tree, &install_dir).map_err(InstallError::CopyFailed)?;
+
+    std::fs::remove_dir_all(&temp).ok();
+
+    // Build manifest
+    manifest["installDir"] = serde_json::Value::String(install_dir.to_string_lossy().to_string());
+    manifest["trustStatus"] = serde_json::Value::String("unknown".to_string());
+    if manifest.get("config").is_none() {
+        manifest["config"] = serde_json::json!({});
+    }
+
+    let manifest_path = install_dir.join("manifest.json");
+    let output = serde_json::to_string_pretty(&manifest).map_err(InstallError::Serialize)?;
+    write_manifest_atomic(&manifest_path, output.as_bytes(), readers)
+        .map_err(InstallError::WriteManifest)?;
+
+    // Run the setup script the manifest declares for this host, through the
+    // same selector every other install path uses (camelCase keys: a repo
+    // shipping "setupScript" must not be skipped because a snake_case read
+    // found nothing).
+    if run_setup {
+        if let Some(setup_script_ref) = crate::setup::script_for_host(
+            crate::platform::host_platform(),
+            manifest.get("setupScriptWindows").and_then(|v| v.as_str()),
+            manifest.get("setupScript").and_then(|v| v.as_str()),
+        ) {
+            let setup_script = setup_script_ref.to_string();
+            let config: std::collections::HashMap<String, serde_json::Value> = manifest
+                .get("config")
+                .and_then(|c| c.as_object())
+                .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            match setup::run_setup(&setup_script, &install_dir, &config) {
+                Ok(()) => {
+                    manifest["setupScriptStatus"] = serde_json::json!("ok");
+                    manifest["setupScriptPath"] =
+                        serde_json::json!(install_dir.join(&setup_script).to_string_lossy());
+                    manifest["setupScriptRunAt"] = serde_json::Value::String(rfc3339_now());
+                }
+                Err(e) => {
+                    manifest["setupScriptStatus"] = serde_json::json!(format!("failed: {}", e));
+                    let detail = e.to_string();
+                    let output =
+                        serde_json::to_string_pretty(&manifest).map_err(InstallError::Serialize)?;
+                    write_manifest_atomic(&manifest_path, output.as_bytes(), readers)
+                        .map_err(InstallError::WriteManifest)?;
+                    return Err(InstallError::SetupFailed(format!(
+                        "{} (the server is installed but likely unlaunchable; \
+                         fix the cause and re-run `dmcp setup {}`)",
+                        detail, server_id
+                    )));
+                }
+            }
+        } else {
+            manifest["setupScriptStatus"] = serde_json::json!("skipped: no script defined");
+        }
+    }
+
+    let output = serde_json::to_string_pretty(&manifest).map_err(InstallError::Serialize)?;
+    write_manifest_atomic(&manifest_path, output.as_bytes(), readers)
+        .map_err(InstallError::WriteManifest)?;
+
+    // Update index with keywords
+    let keywords: Vec<String> = manifest
+        .get("keywords")
+        .and_then(|k| k.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    update_index_add(paths, &server_id, &manifest_path, scope, &keywords)?;
+
+    Ok(())
+}
+
+/// A unique scratch directory per clone: parallel tests share a PID, so the
+/// pid alone is not unique among them.
+fn temp_clone_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("dmcp-clone-{}-{}", std::process::id(), n))
+}
+
+/// Try to read a manifest from a cloned repo
+fn try_read_manifest_from_repo(repo_dir: &Path) -> Result<Option<serde_json::Value>, InstallError> {
+    // Try well-known locations
+    for name in ["manifest.json", "README.md"] {
+        let f = repo_dir.join(name);
+        if f.exists() {
+            if name.ends_with(".md") {
+                // For README.md, try to extract id/name from first lines
+                if let Ok(content) = std::fs::read_to_string(&f) {
+                    let lines: Vec<&str> = content.lines().take(10).collect();
+                    let id = lines
+                        .iter()
+                        .find(|l| l.to_lowercase().starts_with("# id:"))
+                        .map(|l| l.strip_prefix("# id:").unwrap_or(l).trim())
+                        .or(Some("unknown"));
+                    let name = lines
+                        .iter()
+                        .find(|l| l.to_lowercase().starts_with("# name:"))
+                        .map(|l| l.strip_prefix("# name:").unwrap_or(l).trim())
+                        .or(Some("unknown"));
+                    return Ok(Some(serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "version": "0.1.0",
+                        "transports": [{"type": "stdio", "command": "server.py"}],
+                        "installDir": repo_dir.to_string_lossy(),
+                        "trustStatus": "unknown",
+                        "config": {}
+                    })));
+                }
+            } else {
+                // For JSON manifest
+                if let Ok(mf) = std::fs::read_to_string(&f) {
+                    if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&mf) {
+                        return Ok(Some(manifest));
+                    }
+                }
+            }
+        }
+    }
+
+    // Try to find any JSON file that looks like a manifest
+    if let Ok(entries) = std::fs::read_dir(repo_dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "json") {
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) {
+                        let has_id = manifest.get("id").is_some();
+                        let has_transports = manifest.get("transports").is_some();
+                        if has_id || has_transports {
+                            return Ok(Some(manifest));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Find the server's install directory in a cloned repo: the repo itself
+/// when it ships a manifest (the whole tree is the server), else the
+/// directory holding the entry-point script.
+fn find_install_tree(repo_dir: &Path, has_manifest: bool) -> PathBuf {
+    if has_manifest {
+        return repo_dir.to_path_buf();
+    }
+    if let Some(src) = find_server_source(repo_dir) {
+        if let Some(parent) = src.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    repo_dir.to_path_buf()
+}
+
+/// Find the server source file in a cloned repo
+fn find_server_source(repo_dir: &Path) -> Option<PathBuf> {
+    // Try well-known entry-point names
+    for name in ["server.py", "main.py", "app.py", "__main__.py"] {
+        let f = repo_dir.join(name);
+        if f.exists() {
+            return Some(f);
+        }
+    }
+
+    // Any .py file in the repo root
+    if let Ok(entries) = std::fs::read_dir(repo_dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "py") {
+                return Some(entry.path());
+            }
+        }
+    }
+
+    None
 }
 
 /// Resolve install scope: from --system/--user override, or from registry's "scope" field (default "user").
@@ -1901,5 +2177,161 @@ mod tests {
             mode_of(&paths.user_install_dir().join("test.server/manifest.json")),
             0o600
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Git repo installs
+    // -----------------------------------------------------------------------
+
+    /// A local git repo serves as the stand-in for a GitHub URL: the install
+    /// clones it, finds the manifest inside, and installs from it.
+    #[test]
+    fn a_git_repo_with_a_manifest_installs() {
+        let tree = TempTree::new();
+        let paths = tree.paths();
+        let repo = tree.root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("manifest.json"),
+            r#"{"id":"com.git.test","name":"Git Test","version":"0.1.0","transports":[{"type":"stdio","command":"python","args":["server.py"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("server.py"), "# fake server\n").unwrap();
+        git_init_and_commit(&repo);
+
+        install_git_repo(
+            &paths,
+            repo.to_str().unwrap(),
+            crate::discovery::Scope::User,
+            false,
+            false,
+            "com.git.test".to_string(),
+        )
+        .expect("a repo with a manifest installs");
+
+        let manifest_path = paths.user_install_dir().join("com.git.test/manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["id"], "com.git.test");
+        assert_eq!(
+            manifest["trustStatus"], "unknown",
+            "no registry reviewed a git-repo server"
+        );
+        assert!(
+            paths
+                .user_install_dir()
+                .join("com.git.test/server.py")
+                .exists(),
+            "the server source is copied into the install dir"
+        );
+    }
+
+    /// A repo with no manifest gets a minimal one built for it, so the server
+    /// still shows up in `dmcp list` and can be called.
+    #[test]
+    fn a_git_repo_without_a_manifest_gets_a_minimal_one() {
+        let tree = TempTree::new();
+        let paths = tree.paths();
+        let repo = tree.root.join("bare");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("server.py"), "# fake server\n").unwrap();
+        git_init_and_commit(&repo);
+
+        install_git_repo(
+            &paths,
+            repo.to_str().unwrap(),
+            crate::discovery::Scope::User,
+            false,
+            false,
+            "com.git.bare".to_string(),
+        )
+        .expect("a repo with only a server.py installs with a built manifest");
+
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.user_install_dir().join("com.git.bare/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["id"], "com.git.bare");
+        assert_eq!(manifest["trustStatus"], "unknown");
+    }
+
+    /// A manifest inside the repo that declares foreign platforms is refused
+    /// before anything is written — the same gate a registry install has.
+    #[test]
+    fn a_git_repo_manifest_declaring_foreign_platforms_is_refused() {
+        let tree = TempTree::new();
+        let paths = tree.paths();
+        let repo = tree.root.join("foreign");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("manifest.json"),
+            format!(
+                r#"{{"id":"com.git.foreign","transports":[{{"type":"stdio","command":"x"}}],"platforms":["{}"]}}"#,
+                crate::platform::foreign_platform()
+            ),
+        )
+        .unwrap();
+        git_init_and_commit(&repo);
+
+        let err = install_git_repo(
+            &paths,
+            repo.to_str().unwrap(),
+            crate::discovery::Scope::User,
+            false,
+            false,
+            "com.git.foreign".to_string(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallError::PlatformUnsupported(_)));
+        assert!(
+            !paths.user_install_dir().join("com.git.foreign").exists(),
+            "a refused git install writes nothing"
+        );
+    }
+
+    /// A missing git repository (or a URL that is not a repo) fails the clone
+    /// instead of installing an empty server.
+    #[test]
+    fn a_git_url_that_is_not_a_repo_fails_the_clone() {
+        let tree = TempTree::new();
+        let paths = tree.paths();
+        let err = install_git_repo(
+            &paths,
+            tree.root.join("no-such-repo").to_str().unwrap(),
+            crate::discovery::Scope::User,
+            false,
+            false,
+            "com.git.missing".to_string(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallError::GitFailed(_)));
+        assert!(!paths.user_install_dir().join("com.git.missing").exists());
+    }
+
+    /// `git init` + one commit, so the clone in install_git_repo has a HEAD.
+    /// An empty repo has no commit and cannot be cloned, so a placeholder file
+    /// is added when the test wrote none.
+    fn git_init_and_commit(repo: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .expect("git is available");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let has_files = std::fs::read_dir(repo)
+            .map(|mut d| d.any(|e| e.map(|e| e.file_name() != ".git").unwrap_or(false)))
+            .unwrap_or(false);
+        if !has_files {
+            std::fs::write(repo.join("placeholder.txt"), "git needs a file").unwrap();
+        }
+        run(&["init", "-q"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
     }
 }
