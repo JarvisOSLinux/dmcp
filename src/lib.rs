@@ -30,8 +30,8 @@ pub mod update;
 pub mod vector_index;
 
 pub use browse::{
-    filter_servers_by_keywords, list_registry_servers, list_registry_servers_from_url,
-    RegistryServer,
+    count_registry_servers, filter_servers_by_keywords, list_registry_servers,
+    list_registry_servers_from_url, RegistryServer,
 };
 pub use call::{call_tool, format_call_result, list_tools};
 pub use config::set_config_value;
