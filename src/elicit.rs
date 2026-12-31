@@ -96,8 +96,7 @@ impl From<PromptAnswer> for ElicitResult {
                 // The reply must conform to the requested schema, which is an
                 // object. Anything else is the driver's bug, and dropping it
                 // beats sending the server a shape it cannot read.
-                ElicitResult::new(ElicitationAction::Accept)
-                    .with_content_if_object(content)
+                ElicitResult::new(ElicitationAction::Accept).with_content_if_object(content)
             }
             PromptAnswer::Decline => ElicitResult::new(ElicitationAction::Decline),
             PromptAnswer::Cancel => ElicitResult::new(ElicitationAction::Cancel),
@@ -232,9 +231,8 @@ impl ClientHandler for ServerClient {
         // would invite questions into a path whose only reply is "no".
         let mut info = rmcp::model::InitializeRequestParams::default();
         if self.can_ask() {
-            info.capabilities.elicitation = Some(
-                ElicitationCapability::new().with_form(FormElicitationCapability::new()),
-            );
+            info.capabilities.elicitation =
+                Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
         }
         info
     }

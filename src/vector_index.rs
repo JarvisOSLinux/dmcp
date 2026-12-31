@@ -154,7 +154,14 @@ impl VectorIndex {
             std::fs::create_dir_all(parent).map_err(VectorIndexError::Io)?;
         }
         let content = serde_json::to_string_pretty(self).map_err(VectorIndexError::Serialize)?;
-        std::fs::write(path, content).map_err(VectorIndexError::Io)
+        // Written beside it and renamed over it: a search reads this file
+        // while a sync rewrites it, and found it half written.
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, content).map_err(VectorIndexError::Io)?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            VectorIndexError::Io(e)
+        })
     }
 
     /// Cosine similarity between two vectors. Returns 0.0 if lengths differ or either is zero.
@@ -274,6 +281,28 @@ impl std::error::Error for VectorIndexError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_replaces_the_file_whole_and_leaves_nothing_beside_it() {
+        let dir = std::env::temp_dir().join(format!("dmcp-index-save-{}", std::process::id()));
+        let path = dir.join("index.json");
+        let mut index = VectorIndex {
+            last_synced: Some("first".to_string()),
+            ..Default::default()
+        };
+        index.save(&path).unwrap();
+        index.last_synced = Some("second".to_string());
+        index.save(&path).unwrap();
+        let loaded = VectorIndex::load(&path).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.last_synced.as_deref(), Some("second"));
+        assert_eq!(left, vec![std::ffi::OsString::from("index.json")]);
+    }
+
     use super::*;
     use crate::platform::{foreign_platform, host_platform};
 

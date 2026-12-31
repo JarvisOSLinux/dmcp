@@ -106,6 +106,40 @@ pub fn list_registry_servers(
     (servers, errors)
 }
 
+/// How many servers the configured registry sources list (duplicates across
+/// sources counted, as `list_registry_servers` returns them), and the sources
+/// that could not be read.
+///
+/// Only the registry documents are fetched. `count` used to list them, and a
+/// listing fetches the manifest of every entry that names no transport, one
+/// after another, to show one: on 2026-12-30 no entry of either source named
+/// one, so a count fetched 88 manifests, 42 s, for a number.
+pub fn count_registry_servers(
+    paths: &Paths,
+    include_user: bool,
+    include_system: bool,
+) -> (usize, Vec<BrowseError>) {
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            errors.push(BrowseError::HttpClient(e));
+            return (count, errors);
+        }
+    };
+    for (url, _scope) in list_sources(paths, include_user, include_system) {
+        match fetch_registry_document(&client, &url) {
+            Ok(registry) => count += registry_entries(&registry).len(),
+            Err(e) => errors.push(BrowseError::FetchFailed {
+                url: url.clone(),
+                cause: e,
+            }),
+        }
+    }
+    (count, errors)
+}
+
 /// Filter servers by keywords. A server matches if any keyword (case-insensitive) appears in
 /// id, name, summary, or the server's keywords.
 pub fn filter_servers_by_keywords(
@@ -139,27 +173,33 @@ pub fn filter_servers_by_keywords(
         .collect()
 }
 
-fn fetch_registry(
+fn fetch_registry_document(
     client: &reqwest::blocking::Client,
     url: &str,
-) -> Result<Vec<RegistryServer>, reqwest::Error> {
+) -> Result<serde_json::Value, reqwest::Error> {
     let resp = client.get(url).send()?;
     if !resp.status().is_success() {
         return Err(resp.error_for_status().unwrap_err());
     }
-    let registry: serde_json::Value = resp.json()?;
-    let servers_val = registry.get("servers");
-    let servers_array: Vec<serde_json::Value> = match servers_val {
-        Some(s) if s.is_array() => s.as_array().unwrap().clone(),
-        Some(s) if s.is_object() => {
-            let obj = s.as_object().unwrap();
-            obj.values().cloned().collect()
-        }
-        _ => return Ok(vec![]),
-    };
+    resp.json()
+}
 
+/// A registry document's server entries, whether `servers` is a list or a map.
+fn registry_entries(registry: &serde_json::Value) -> Vec<serde_json::Value> {
+    match registry.get("servers") {
+        Some(serde_json::Value::Array(a)) => a.clone(),
+        Some(serde_json::Value::Object(o)) => o.values().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn fetch_registry(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<Vec<RegistryServer>, reqwest::Error> {
+    let registry = fetch_registry_document(client, url)?;
     let mut result = Vec::new();
-    for server in servers_array {
+    for server in registry_entries(&registry) {
         let mut entry = registry_server_from_entry(&server, url);
 
         if entry.transport == "?" {

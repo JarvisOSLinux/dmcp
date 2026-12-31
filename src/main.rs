@@ -1419,8 +1419,8 @@ fn main() {
 
         Commands::Count { json } => {
             let local_count = list_servers(&paths, true, true, false).len();
-            let (registry_servers, _errors) = list_registry_servers(&paths, true, true);
-            let registry_count = registry_servers.len();
+            let (registry_count, _errors) =
+                dmcp::browse::count_registry_servers(&paths, true, true);
             let total = local_count + registry_count;
 
             if json {
