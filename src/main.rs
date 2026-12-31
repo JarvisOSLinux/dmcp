@@ -1447,6 +1447,12 @@ fn main() {
                     "Synced: {} server vectors, {} tool vectors indexed.",
                     result.servers_indexed, result.tools_indexed
                 );
+                if result.kept > 0 {
+                    println!(
+                        "Kept {} vectors from the last sync: a registry could not be reached.",
+                        result.kept
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("Error: {}", e);

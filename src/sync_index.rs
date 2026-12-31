@@ -16,6 +16,8 @@ pub struct SyncResult {
     pub servers_indexed: usize,
     pub tools_indexed: usize,
     pub errors: Vec<String>,
+    /// Entries kept from the last sync because a source could not be reached.
+    pub kept: usize,
 }
 
 #[derive(Debug)]
@@ -39,16 +41,13 @@ impl std::error::Error for SyncError {}
 /// - Keeps `"local"` entries (from `dmcp index-server`) unchanged.
 /// - If a local entry is missing a description, falls back to `@mcp.tool`
 ///   docstrings found in the server's install directory.
-/// - If a registry is unreachable, reports a warning and continues.
+/// - If a registry is unreachable, reports a warning, keeps what the index
+///   had from the last sync (see [`apply_fetches`]) and continues.
 /// - Updates `embedding_spec` from the first server that declares one.
 pub fn sync_index(paths: &Paths) -> Result<SyncResult, SyncError> {
     let index_path = paths.vector_index_path();
 
-    // Load existing index, keeping local entries
     let mut index = VectorIndex::load(&index_path).map_err(SyncError::VectorIndex)?;
-
-    // Drop all registry entries; they will be re-fetched
-    index.entries.retain(|e| e.source != "registry");
 
     // Enrich local entries that are missing descriptions from @mcp.tool docstrings
     enrich_local_entries_from_doc_comments(paths, &mut index);
@@ -65,17 +64,59 @@ pub fn sync_index(paths: &Paths) -> Result<SyncResult, SyncError> {
                 servers_indexed: 0,
                 tools_indexed: 0,
                 errors: vec![format!("Failed to build HTTP client: {}", e)],
+                kept: 0,
             });
         }
     };
 
-    let sources = list_sources(paths, true, true);
+    let fetches: Vec<Result<RegistryEmbeddings, String>> = list_sources(paths, true, true)
+        .iter()
+        .map(|(url, _scope)| {
+            fetch_embeddings_from_registry(&client, url)
+                .map_err(|e| format!("Warning: skipping {}: {}", url, e))
+        })
+        .collect();
+    let reached_one = fetches.iter().any(|f| f.is_ok());
+    let result = apply_fetches(&mut index, fetches);
+
+    if reached_one {
+        index.last_synced = Some(rfc3339_now());
+    }
+    index.save(&index_path).map_err(SyncError::VectorIndex)?;
+
+    Ok(result)
+}
+
+/// Replace the index's registry entries with what the sources gave.
+///
+/// A source that could not be reached keeps what the last sync had: dispatch
+/// syncs as JARVIS starts, and a JARVIS started at boot before the network was
+/// up (2026-12-30) emptied the index, and semantic search with it, until the
+/// next sync. Entries are not tagged with their source, so while one is
+/// unreachable a server the others no longer list stays too; the next sync
+/// that reaches every source drops it, as before.
+fn apply_fetches(
+    index: &mut VectorIndex,
+    fetches: Vec<Result<RegistryEmbeddings, String>>,
+) -> SyncResult {
+    let unreachable = fetches.iter().any(|f| f.is_err());
+    let previous: Vec<VectorEntry> = if unreachable {
+        index
+            .entries
+            .iter()
+            .filter(|e| e.source == "registry")
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    index.entries.retain(|e| e.source != "registry");
+
     let mut servers_indexed = 0usize;
     let mut tools_indexed = 0usize;
     let mut errors = Vec::new();
-
-    for (url, _scope) in &sources {
-        match fetch_embeddings_from_registry(&client, url) {
+    for fetch in fetches {
+        match fetch {
             Ok(fetched) => {
                 for (server_id, new_entries, maybe_spec) in fetched {
                     // Adopt embedding spec from the first server that provides one
@@ -91,20 +132,29 @@ pub fn sync_index(paths: &Paths) -> Result<SyncResult, SyncError> {
                     index.upsert_server_entries(&server_id, new_entries);
                 }
             }
-            Err(e) => {
-                errors.push(format!("Warning: skipping {}: {}", url, e));
-            }
+            Err(e) => errors.push(e),
         }
     }
 
-    index.last_synced = Some(rfc3339_now());
-    index.save(&index_path).map_err(SyncError::VectorIndex)?;
+    let refreshed: std::collections::HashSet<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.source == "registry")
+        .map(|e| e.server_id.clone())
+        .collect();
+    let before = index.entries.len();
+    index.entries.extend(
+        previous
+            .into_iter()
+            .filter(|e| !refreshed.contains(&e.server_id)),
+    );
 
-    Ok(SyncResult {
+    SyncResult {
         servers_indexed,
         tools_indexed,
         errors,
-    })
+        kept: index.entries.len() - before,
+    }
 }
 
 /// Fetch all servers with embeddings from one registry URL.
@@ -528,5 +578,119 @@ mod tests {
             assert!(!e.platforms_malformed);
             assert!(!e.unsupported_on(host_platform()));
         }
+    }
+
+    fn entry(server_id: &str, source: &str, vector: f32) -> VectorEntry {
+        VectorEntry {
+            server_id: server_id.to_string(),
+            server_name: server_id.to_string(),
+            server_description: None,
+            tool_name: None,
+            tool_description: None,
+            parameter_schema: None,
+            vector: vec![vector, 0.0],
+            source: source.to_string(),
+            platforms: None,
+            platforms_malformed: false,
+            fixture: false,
+        }
+    }
+
+    fn fetched(server_id: &str, vector: f32) -> RegistryEmbeddings {
+        vec![(
+            server_id.to_string(),
+            vec![entry(server_id, "registry", vector)],
+            None,
+        )]
+    }
+
+    fn last_sync() -> VectorIndex {
+        VectorIndex {
+            entries: vec![
+                entry("a", "registry", 1.0),
+                entry("b", "registry", 1.0),
+                entry("mine", "local", 1.0),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn vector_of(index: &VectorIndex, server_id: &str) -> Option<f32> {
+        index
+            .entries
+            .iter()
+            .find(|e| e.server_id == server_id)
+            .map(|e| e.vector[0])
+    }
+
+    /// 2026-12-30: JARVIS started at boot before DNS worked, the sync reached
+    /// no registry, and the index it saved was empty.
+    #[test]
+    fn no_source_reached_keeps_the_last_sync() {
+        let mut index = last_sync();
+        let result = apply_fetches(&mut index, vec![Err("down".into()), Err("down".into())]);
+        assert_eq!(vector_of(&index, "a"), Some(1.0));
+        assert_eq!(vector_of(&index, "b"), Some(1.0));
+        assert_eq!(vector_of(&index, "mine"), Some(1.0));
+        assert_eq!(result.kept, 2);
+        assert_eq!(result.servers_indexed, 0);
+        assert_eq!(result.errors.len(), 2);
+    }
+
+    #[test]
+    fn a_source_reached_replaces_what_it_gives_and_the_rest_is_kept() {
+        let mut index = last_sync();
+        let result = apply_fetches(&mut index, vec![Ok(fetched("a", 2.0)), Err("down".into())]);
+        assert_eq!(vector_of(&index, "a"), Some(2.0));
+        assert_eq!(vector_of(&index, "b"), Some(1.0));
+        assert_eq!(
+            index.entries.iter().filter(|e| e.server_id == "a").count(),
+            1
+        );
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.servers_indexed, 1);
+    }
+
+    #[test]
+    fn every_source_reached_drops_what_none_lists() {
+        let mut index = last_sync();
+        let result = apply_fetches(&mut index, vec![Ok(fetched("a", 2.0)), Ok(Vec::new())]);
+        assert_eq!(vector_of(&index, "a"), Some(2.0));
+        assert_eq!(vector_of(&index, "b"), None);
+        assert_eq!(vector_of(&index, "mine"), Some(1.0));
+        assert_eq!(result.kept, 0);
+    }
+
+    #[test]
+    fn a_sync_that_reached_nothing_leaves_the_saved_index_and_its_date() {
+        let n = std::process::id();
+        let root = std::env::temp_dir().join(format!("dmcp-sync-keeps-{}", n));
+        let paths = Paths {
+            user_sources: root.join("user/sources.list"),
+            user_install_dir: root.join("user/installed"),
+            system_sources: root.join("system/sources.list"),
+            system_install_dir: root.join("system/installed"),
+            vector_index_dir: root.join("vector"),
+        };
+        std::fs::create_dir_all(root.join("user")).unwrap();
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        // Port 9 (discard) refuses at once on loopback: a source that is down.
+        std::fs::write(&paths.user_sources, "http://127.0.0.1:9/registry.json\n").unwrap();
+        std::fs::write(&paths.system_sources, "").unwrap();
+        let saved = VectorIndex {
+            last_synced: Some("2026-12-29T18:52:10Z".to_string()),
+            ..last_sync()
+        };
+        saved.save(&paths.vector_index_path()).unwrap();
+
+        let result = sync_index(&paths).unwrap();
+        let index = VectorIndex::load(&paths.vector_index_path()).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert_eq!(result.kept, 2);
+        assert_eq!(vector_of(&index, "a"), Some(1.0));
+        assert_eq!(vector_of(&index, "b"), Some(1.0));
+        assert_eq!(index.last_synced.as_deref(), Some("2026-12-29T18:52:10Z"));
     }
 }
