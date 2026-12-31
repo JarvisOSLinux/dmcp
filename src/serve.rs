@@ -480,7 +480,9 @@ impl DmcpServer {
     }
 }
 
-#[tool_handler]
+// rmcp 3 builds a fresh router per request unless told to use the one
+// `new` built.
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for DmcpServer {
     fn get_info(&self) -> InitializeResult {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
