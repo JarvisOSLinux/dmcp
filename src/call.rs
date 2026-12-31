@@ -56,6 +56,9 @@ pub enum CallError {
     RemoteNotSupported(String),
     ConnectionFailed(String),
     ToolCallFailed(String),
+    /// Nobody reads the result any more: whoever started the call was killed
+    /// or exited while the tool ran, so the server was stopped.
+    CallerGone(String),
 }
 
 impl std::fmt::Display for CallError {
@@ -115,6 +118,12 @@ impl std::fmt::Display for CallError {
             }
             CallError::ConnectionFailed(e) => write!(f, "Connection failed: {}", e),
             CallError::ToolCallFailed(e) => write!(f, "Tool call failed: {}", e),
+            CallError::CallerGone(id) => write!(
+                f,
+                "The call to '{}' was stopped: whoever started it stopped \
+                 reading its result before the tool answered.",
+                id
+            ),
         }
     }
 }
@@ -773,8 +782,36 @@ pub fn build_stdio_command(
     cmd.args(&args)
         .current_dir(&plan.current_dir)
         .envs(plan.env);
+    stop_with_this_process(&mut cmd);
     Ok((cmd, env_file))
 }
+
+/// The server is sent SIGTERM when this dmcp dies, however it dies.
+///
+/// rmcp makes the server the leader of a process group of its own, so killing
+/// dmcp's group (dispatch's kill) reaches dmcp and not the server, which would
+/// otherwise run on until its work is done. A SIGKILLed dmcp can do nothing
+/// itself; the kernel's parent-death signal still reaches the server.
+#[cfg(target_os = "linux")]
+fn stop_with_this_process(cmd: &mut Command) {
+    let parent = std::process::id();
+    // SAFETY: between fork and exec the hook makes only prctl and getppid
+    // system calls and touches no lock or allocation.
+    unsafe {
+        cmd.pre_exec(move || {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                .map_err(std::io::Error::from)?;
+            // dmcp may have died before the signal was armed.
+            if nix::unistd::getppid().as_raw() as u32 != parent {
+                return Err(std::io::Error::other("dmcp exited as its server started"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_with_this_process(_cmd: &mut Command) {}
 
 /// Call a tool on an installed MCP server.
 pub async fn call_tool(
@@ -867,16 +904,54 @@ async fn drive_stdio_call(
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    let result = client
-        .call_tool(call_params(tool_name, args_obj))
-        .await
-        .map_err(|e| CallError::ToolCallFailed(e.to_string()));
+    let result = tokio::select! {
+        r = client.call_tool(call_params(tool_name, args_obj)) => {
+            r.map_err(|e| CallError::ToolCallFailed(e.to_string()))
+        }
+        () = caller_gone() => Err(CallError::CallerGone(id.to_string())),
+    };
 
     // Cancelled on the error path too, not just success: the relay behind this
-    // call drains at EOF, and EOF only comes once the child is gone.
+    // call drains at EOF, and EOF only comes once the child is gone. For a
+    // caller that went away this is the stop: rmcp closes the server's stdin,
+    // then signals its process group.
     client.cancel().await.ok();
 
     result
+}
+
+/// How often a running call checks that its result still has a reader.
+const CALLER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Resolves once nothing reads this process's stdout, where the result goes.
+///
+/// Killing whoever started the call does not reach the server: rmcp gives it a
+/// process group of its own, and the root half of an elevation is out of the
+/// caller's reach whatever the group. A pipe whose reader has gone reports
+/// POLLERR (a terminal that hung up, POLLHUP), so this notices every way the
+/// caller can go, its own death included. A file or /dev/null never does.
+#[cfg(unix)]
+async fn caller_gone() {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd;
+    let stdout = std::io::stdout();
+    loop {
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::empty())];
+        if poll(&mut fds, PollTimeout::ZERO).is_ok() {
+            let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+            if revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP)
+                && !revents.contains(PollFlags::POLLNVAL)
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(CALLER_CHECK_INTERVAL).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn caller_gone() {
+    std::future::pending().await
 }
 
 async fn call_tool_remote(
