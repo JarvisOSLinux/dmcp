@@ -19,6 +19,8 @@ standard library. Two tools, each proving one half of relay-and-buffer:
     failed call's error text must carry only the bounded TAIL of that flood
     (last marker present, first absent, truncation announced), while the
     live relay still streams the whole flood through.
+  * ``block_forever`` writes its pid to stderr and then never answers or
+    reads stdin, like a shell server waiting on a job: only a signal stops it.
 """
 
 import json
@@ -38,6 +40,11 @@ TOOLS = [
     {
         "name": "explode",
         "description": "Log to stderr, then die without answering",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "block_forever",
+        "description": "Log this process's pid to stderr, then never answer",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -105,6 +112,11 @@ def handle(msg):
             sys.stderr.write("FAKE_TRACEBACK: something terrible happened\n")
             sys.stderr.flush()
             os._exit(1)
+        elif name == "block_forever":
+            sys.stderr.write("BLOCKING pid=%d\n" % os.getpid())
+            sys.stderr.flush()
+            while True:
+                time.sleep(1)
         elif name == "flood_and_explode":
             # ~300 KiB between the markers: several times the 64 KiB the
             # caller may retain, so only the tail can survive.
