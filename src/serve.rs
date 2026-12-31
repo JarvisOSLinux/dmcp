@@ -285,10 +285,14 @@ impl DmcpServer {
                         "Installed {}{}",
                         p.id, notice
                     ))])),
-                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                        e.to_string(),
+                    )])),
                 }
             }
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )])),
         }
     }
 
@@ -303,7 +307,11 @@ impl DmcpServer {
         // One registry fetch, shared with the CLI's `dmcp update` path.
         let assessed = match crate::update::assess_servers(&self.paths, std::slice::from_ref(&id)) {
             Ok(a) => a,
-            Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    e.to_string(),
+                )]))
+            }
         };
         let Some(assessed) = assessed.into_iter().next() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -316,10 +324,12 @@ impl DmcpServer {
             UpdateDecision::Disowned(msg) | UpdateDecision::Refuse(msg) => {
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
-            UpdateDecision::UpToDate => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "{} is already up to date (registry manifest hash matches the installed copy)",
-                id
-            ))])),
+            UpdateDecision::UpToDate => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "{} is already up to date (registry manifest hash matches the installed copy)",
+                    id
+                ))]))
+            }
             UpdateDecision::Refresh { warning } => {
                 let old = assessed.report.installed_hash.as_deref().unwrap_or("none");
                 let new = assessed.report.registry_hash.as_deref().unwrap_or("none");
@@ -334,7 +344,9 @@ impl DmcpServer {
                             prefix, id, old, new
                         ))]))
                     }
-                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                        e.to_string(),
+                    )])),
                 }
             }
         }
@@ -351,7 +363,9 @@ impl DmcpServer {
                 "Uninstalled {}",
                 id
             ))])),
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )])),
         }
     }
 
@@ -366,7 +380,9 @@ impl DmcpServer {
                 "Set {} = {}",
                 p.key, p.value
             ))])),
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )])),
         }
     }
 
@@ -391,7 +407,9 @@ impl DmcpServer {
                 let json = serde_json::to_string_pretty(&out).unwrap_or_default();
                 Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )])),
         }
     }
 
@@ -403,7 +421,9 @@ impl DmcpServer {
         let p = params.0;
         match crate::call::call_tool(&self.paths, &p.id, &p.tool, p.args).await {
             Ok(result) => Ok(result),
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )])),
         }
     }
 
