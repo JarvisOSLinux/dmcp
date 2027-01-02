@@ -42,7 +42,5 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Lib tests only: the integration tests have not been checked on
-      # Windows yet.
       - name: Test
-        run: cargo test --lib
+        run: cargo test --locked
