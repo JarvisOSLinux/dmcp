@@ -8,6 +8,7 @@
 //!
 //! Every test skips gracefully when `python3` is not on PATH.
 
+// Unix only: these tests use Unix-domain sockets and Unix-only fs/permission APIs.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
